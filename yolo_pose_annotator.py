@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-YOLO Pose Annotator - PySide6 edition (v3)
+YOLO Pose Annotator - PySide6 edition (v4)
 
 Features:
 - Modern dark desktop interface with per-class color palette & display toggles
 - Dataset folder selection (supports dataset/images/train or any image folder)
+- Custom label save folder selection (with optional label migration & reset to default)
 - Per-class keypoint definitions, skeleton connections, and horizontal flip symmetry (flip_idx)
 - Class management (add, rename, remove) & keypoint management with safe in-memory and disk .txt remapping
 - Searchable class selection after drawing each bounding box
@@ -25,7 +26,7 @@ Install:
     pip install ultralytics
 
 Run:
-    python yolo_pose_annotator_v3.py
+    python yolo_pose_annotator_v4.py
 """
 
 import copy
@@ -348,6 +349,46 @@ def resolve_dynamic_yaml_paths(dataset_root: Path, image_dir: Path):
     if sibling_val.exists() and sibling_val != image_dir:
         return rel, sibling_val.relative_to(dataset_root).as_posix()
     return rel, rel
+
+
+def resolve_label_dir(
+    dataset_root: Path,
+    image_dir: Path,
+    pending_custom_dir: Path = None,
+    config_custom_dir: str = None,
+) -> Path:
+    """Resolve the active label save directory (pending user choice > saved custom > default)."""
+    default_dir = dataset_root / "labels" / image_dir.name
+    if pending_custom_dir is not None:
+        return Path(pending_custom_dir)
+    if config_custom_dir:
+        candidate = Path(config_custom_dir)
+        if candidate.is_dir():
+            return candidate
+    return default_dir
+
+
+def copy_matching_label_files(
+    image_files,
+    src_dir: Path,
+    dst_dir: Path,
+    overwrite: bool = True,
+) -> int:
+    """Copy existing YOLO .txt label files matching image_files from src_dir to dst_dir."""
+    if not src_dir or not dst_dir or not src_dir.exists():
+        return 0
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for img_path in image_files:
+        src_lbl = src_dir / f"{img_path.stem}.txt"
+        if not src_lbl.is_file():
+            continue
+        dst_lbl = dst_dir / src_lbl.name
+        if dst_lbl.exists() and not overwrite:
+            continue
+        shutil.copy2(src_lbl, dst_lbl)
+        copied += 1
+    return copied
 
 
 def export_split_dataset(
@@ -1160,7 +1201,7 @@ class YOLOPoseAnnotator(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("YOLO Pose Annotator — PySide6 (v3)")
+        self.setWindowTitle("YOLO Pose Annotator — PySide6 (v4)")
         self.resize(1640, 960)
         self.setMinimumSize(QSize(1120, 720))
 
@@ -1175,6 +1216,9 @@ class YOLOPoseAnnotator(QMainWindow):
         self.image = None
         self.image_width = self.image_height = 0
         self.image_dir = self.dataset_root = self.label_dir = None
+        self.default_label_dir = None
+        self._pending_label_dir = None
+        self._config_custom_label_dir = None
         self.image_counts = []  # annotated object count per image
 
         self.annotations = []
@@ -1233,6 +1277,7 @@ class YOLOPoseAnnotator(QMainWindow):
         groups = [
             [
                 ("Open folder", self.open_folder),
+                ("Save folder", self.select_save_folder),
                 ("Save", self.save_annotations),
                 ("Export split", self.export_split_dialog),
             ],
@@ -1275,10 +1320,27 @@ class YOLOPoseAnnotator(QMainWindow):
         left.setMaximumWidth(330)
         left_layout = QVBoxLayout(left)
         left_layout.addWidget(QLabel("DATASET IMAGES"))
-        self.folder_label = QLabel("No folder selected")
+        self.folder_label = QLabel("Images: No folder selected")
         self.folder_label.setObjectName("muted")
         self.folder_label.setWordWrap(True)
         left_layout.addWidget(self.folder_label)
+
+        self.save_folder_label = QLabel("Save to: (auto)")
+        self.save_folder_label.setObjectName("muted")
+        self.save_folder_label.setWordWrap(True)
+        left_layout.addWidget(self.save_folder_label)
+
+        save_dir_row = QHBoxLayout()
+        select_save_btn = QPushButton("Save folder…")
+        select_save_btn.setToolTip("Choose folder where YOLO .txt label files are loaded and saved (Ctrl+L)")
+        select_save_btn.clicked.connect(self.select_save_folder)
+        self.reset_save_btn = QPushButton("Default")
+        self.reset_save_btn.setToolTip("Reset label save folder back to the dataset default")
+        self.reset_save_btn.setEnabled(False)
+        self.reset_save_btn.clicked.connect(self.reset_save_folder)
+        save_dir_row.addWidget(select_save_btn, 1)
+        save_dir_row.addWidget(self.reset_save_btn)
+        left_layout.addLayout(save_dir_row)
         self.image_list = QListWidget()
         self.image_list.currentRowChanged.connect(self.select_image_row)
         left_layout.addWidget(self.image_list, 1)
@@ -1423,6 +1485,7 @@ class YOLOPoseAnnotator(QMainWindow):
 
         always_active = [
             ("Ctrl+S", self.save_annotations),
+            ("Ctrl+L", self.select_save_folder),
             ("Ctrl+Z", self.undo),
             ("Ctrl+Y", self.redo),
             ("Ctrl+Shift+Z", self.redo),
@@ -1713,6 +1776,14 @@ class YOLOPoseAnnotator(QMainWindow):
         root = self.dataset_root or Path.cwd()
         return root / "pose_config.json"
 
+    def _is_custom_label_dir(self) -> bool:
+        if self.label_dir is None or self.default_label_dir is None:
+            return False
+        try:
+            return self.label_dir.resolve() != self.default_label_dir.resolve()
+        except OSError:
+            return self.label_dir != self.default_label_dir
+
     def save_configuration(self, silent=False):
         data = {
             "classes": self.classes,
@@ -1720,6 +1791,8 @@ class YOLOPoseAnnotator(QMainWindow):
             "skeleton_by_class": self.skeleton_by_class,
             "flip_pairs": [list(p) for p in sanitize_flip_pairs(self.flip_pairs, self.global_keypoints)],
         }
+        if self._is_custom_label_dir():
+            data["custom_label_dir"] = str(self.label_dir)
         try:
             self.config_path().write_text(json.dumps(data, indent=2), encoding="utf-8")
             self.write_yaml()
@@ -1760,6 +1833,10 @@ class YOLOPoseAnnotator(QMainWindow):
             self.flip_pairs = sanitize_flip_pairs(
                 cfg.get("flip_pairs", []),
                 compute_global_keypoints(self.classes, self.keypoints_by_class),
+            )
+            raw_custom_dir = cfg.get("custom_label_dir")
+            self._config_custom_label_dir = (
+                raw_custom_dir if isinstance(raw_custom_dir, str) and raw_custom_dir.strip() else None
             )
             self.selected_class = 0
             self._refresh_classes()
@@ -1807,7 +1884,158 @@ class YOLOPoseAnnotator(QMainWindow):
         if item is not None:
             self._format_image_list_item(item, self.image_files[self.image_index].name, count)
 
+    def _update_folder_labels(self):
+        if self.image_dir is not None:
+            self.folder_label.setText(f"Images: {self.image_dir}")
+        else:
+            self.folder_label.setText("Images: No folder selected")
+        if self.label_dir is not None:
+            tag = " (custom)" if self._is_custom_label_dir() else ""
+            self.save_folder_label.setText(f"Save to{tag}: {self.label_dir}")
+        else:
+            self.save_folder_label.setText("Save to: (auto)")
+        self.reset_save_btn.setEnabled(self._is_custom_label_dir())
+
+    def select_save_folder(self):
+        if self.mode != "idle":
+            QMessageBox.warning(
+                self, "Annotation in progress",
+                "Finish or cancel the current annotation before changing the save folder."
+            )
+            return
+        start_dir = str(self.label_dir or self.image_dir or Path.cwd())
+        folder = QFileDialog.getExistingDirectory(self, "Select label save folder", start_dir)
+        if not folder:
+            return
+        self._apply_new_label_dir(Path(folder))
+
+    def reset_save_folder(self):
+        if self.mode != "idle":
+            QMessageBox.warning(
+                self, "Annotation in progress",
+                "Finish or cancel the current annotation before changing the save folder."
+            )
+            return
+        if self.default_label_dir is None:
+            return
+        self._apply_new_label_dir(self.default_label_dir)
+
+    def _apply_new_label_dir(self, new_dir: Path):
+        if self.label_dir is not None:
+            try:
+                if new_dir.resolve() == self.label_dir.resolve():
+                    self.statusBar().showMessage("Already saving labels to this folder.", 2000)
+                    return
+            except OSError:
+                if new_dir == self.label_dir:
+                    return
+
+        try:
+            new_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.critical(self, "Folder error", f"Cannot access or create folder:\n{exc}")
+            return
+
+        # If no image folder is open yet, store as pending custom save folder.
+        if not self.image_files:
+            self._pending_label_dir = new_dir
+            self.label_dir = new_dir
+            self._update_folder_labels()
+            self.statusBar().showMessage(f"Label save folder set to: {new_dir}", 3000)
+            return
+
+        old_dir = self.label_dir
+        existing_in_old = [
+            old_dir / f"{p.stem}.txt"
+            for p in self.image_files
+            if old_dir is not None and (old_dir / f"{p.stem}.txt").is_file()
+        ]
+        has_current_in_mem = bool(self.annotations)
+
+        copy_to_new = False
+        overwrite_conflicts = True
+        if existing_in_old or has_current_in_mem:
+            msg = QMessageBox(self)
+            msg.setWindowTitle("Switch label save folder")
+            if existing_in_old:
+                msg.setText(
+                    f"Found {len(existing_in_old)} existing label file(s) in the previous save folder.\n\n"
+                    f"New folder:\n{new_dir}\n\n"
+                    "Would you like to copy existing labels into the new folder, "
+                    "or switch and load labels from the new folder as-is?"
+                )
+                btn_copy = msg.addButton("Copy existing labels", QMessageBox.ButtonRole.AcceptRole)
+            else:
+                msg.setText(
+                    f"The current image has {len(self.annotations)} annotation(s) in memory.\n\n"
+                    f"New folder:\n{new_dir}\n\n"
+                    "Save them to the new folder, or switch and load labels from the new folder?"
+                )
+                btn_copy = msg.addButton("Save current to new folder", QMessageBox.ButtonRole.AcceptRole)
+            btn_switch = msg.addButton("Switch without copying", QMessageBox.ButtonRole.ActionRole)
+            msg.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            msg.exec()
+            clicked = msg.clickedButton()
+            if clicked == btn_copy:
+                copy_to_new = True
+            elif clicked == btn_switch:
+                copy_to_new = False
+            else:
+                return
+
+        # Always persist current image to old folder first so nothing is lost.
+        if self.image is not None and old_dir is not None:
+            self.save_annotations(silent=True)
+
+        if copy_to_new and old_dir is not None:
+            conflicts = [
+                p for p in self.image_files
+                if (old_dir / f"{p.stem}.txt").is_file() and (new_dir / f"{p.stem}.txt").is_file()
+            ]
+            if conflicts:
+                reply = QMessageBox.question(
+                    self,
+                    "Overwrite existing labels?",
+                    f"{len(conflicts)} label file(s) already exist in:\n{new_dir}\n\n"
+                    "Overwrite those existing files?",
+                    QMessageBox.StandardButton.Yes
+                    | QMessageBox.StandardButton.No
+                    | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.No,
+                )
+                if reply == QMessageBox.StandardButton.Cancel:
+                    return
+                overwrite_conflicts = reply == QMessageBox.StandardButton.Yes
+            copied = copy_matching_label_files(
+                self.image_files, old_dir, new_dir, overwrite=overwrite_conflicts
+            )
+            self.label_dir = new_dir
+            if self.image is not None and has_current_in_mem and not (new_dir / f"{self.image_files[self.image_index].stem}.txt").exists():
+                self.save_annotations(silent=True)
+            self.load_existing_annotations()
+            self._clear_undo()
+            self.selected_annotation_index = None
+            self.statusBar().showMessage(f"Switched save folder ({copied} label file(s) copied).", 3500)
+        else:
+            self.label_dir = new_dir
+            self.load_existing_annotations()
+            self._clear_undo()
+            self.selected_annotation_index = None
+            self.statusBar().showMessage(f"Save folder set to: {new_dir}", 3000)
+
+        self._refresh_all_image_badges()
+        self._update_folder_labels()
+        self.save_configuration(silent=True)
+        self._redraw()
+        self.update_status()
+
     def open_folder(self):
+        if self.mode != "idle":
+            QMessageBox.warning(
+                self, "Annotation in progress",
+                "Finish or cancel the current annotation before opening a new folder."
+            )
+            return
         folder = QFileDialog.getExistingDirectory(self, "Select images folder")
         if not folder:
             return
@@ -1819,14 +2047,24 @@ class YOLOPoseAnnotator(QMainWindow):
         if not files:
             QMessageBox.warning(self, "No images", "No supported images were found in this folder.")
             return
+        if self.image is not None:
+            self.save_annotations(silent=True)
+
         self.image_dir = image_dir
         self.image_files = files
         self.dataset_root = (
             image_dir.parent.parent if image_dir.parent.name == "images" else image_dir.parent
         )
-        self.label_dir = self.dataset_root / "labels" / image_dir.name
-        self.label_dir.mkdir(parents=True, exist_ok=True)
+        self.default_label_dir = self.dataset_root / "labels" / image_dir.name
+        self._config_custom_label_dir = None
         self.load_configuration()
+
+        had_pending = self._pending_label_dir is not None
+        self.label_dir = resolve_label_dir(
+            self.dataset_root, image_dir, self._pending_label_dir, self._config_custom_label_dir
+        )
+        self._pending_label_dir = None
+        self.label_dir.mkdir(parents=True, exist_ok=True)
         self._refresh_classes()
 
         self.image_counts = [self._count_label_objects(p) for p in files]
@@ -1838,11 +2076,14 @@ class YOLOPoseAnnotator(QMainWindow):
             self.image_list.addItem(item)
         self.image_list.blockSignals(False)
 
-        self.folder_label.setText(str(image_dir))
+        self._update_folder_labels()
         self.image_index = 0
         self.image_list.setCurrentRow(0)
         self.load_current_image()
-        self.write_yaml()
+        if had_pending:
+            self.save_configuration(silent=True)
+        else:
+            self.write_yaml()
 
     def write_yaml(self):
         if not self.dataset_root or not self.classes:
@@ -2826,6 +3067,7 @@ class YOLOPoseAnnotator(QMainWindow):
         lines = format_yolo_pose_lines(
             self.annotations, self.max_keypoints, self.image_width, self.image_height
         )
+        self.label_dir.mkdir(parents=True, exist_ok=True)
         path = self.label_dir / (self.image_files[self.image_index].stem + ".txt")
         path.write_text("\n".join(lines), encoding="utf-8")
         self._sync_current_image_badge()
