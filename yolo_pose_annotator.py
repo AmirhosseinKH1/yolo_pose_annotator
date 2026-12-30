@@ -26,7 +26,7 @@ Install:
     pip install ultralytics
 
 Run:
-    python yolo_pose_annotator_v4.py
+    python yolo_pose_annotator.py
 """
 
 import copy
